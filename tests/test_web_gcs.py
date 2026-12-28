@@ -5,6 +5,8 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import shutil
+import subprocess
 import tempfile
 import time
 import unittest
@@ -29,7 +31,6 @@ from mission.qr_payload_parser import QrRuleConfig
 from mission.result_logger import ResultLogger
 from mission.start_button import StartButtonListener
 from mission.web_gcs import (
-    LatestPreviewBuffer,
     WebGcsServer,
     finalize_preflight_checklist,
     inspect_offline_tiles,
@@ -69,7 +70,7 @@ def _http_json(url: str, payload: dict | None = None) -> tuple[int, dict]:
 
 
 class WebGcsUnitAndIntegrationTest(unittest.TestCase):
-    """Verify 1-slot preview, 3 geofence parsers, disarmed locks, RTL, and offline UI."""
+    """Verify mission status, 3 geofence parsers, disarmed locks, RTL, and offline UI."""
 
     def setUp(self) -> None:
         base = load_settings("config/settings.json")
@@ -425,14 +426,46 @@ class WebGcsUnitAndIntegrationTest(unittest.TestCase):
         self.assertFalse(self._launch_request(mgr, "mode_guided")[0])
         self.assertEqual(len(self.master.mav.commands), 2)
 
-    def test_preview_buffer_keeps_only_newest_frame(self) -> None:
-        buf = LatestPreviewBuffer(fps=10.0, jpeg_quality=55, max_width=400)
-        buf.publish_jpeg(b"frame_1")
-        buf.publish_jpeg(b"frame_2")
-        buf.publish_jpeg(b"frame_3")
-        seq, jpg = buf.get_latest()
-        self.assertEqual(seq, 3)
-        self.assertEqual(jpg, b"frame_3")
+    @unittest.skipUnless(shutil.which("node"), "Node is needed to exercise the local UI script")
+    def test_mission_status_panel(self) -> None:
+        from mission.web_gcs_ui import _INDEX_HTML
+
+        script = _INDEX_HTML.split("<script>")[1].split("</script>")[0]
+        subprocess.run(["node", "--check"], input=script.encode(), check=True)
+        renderer = script[script.index("function renderMissionStatus"):script.index("let commandNoticeUntil")]
+        subprocess.run(["node"], input=(renderer + """
+            const assert = require('node:assert/strict');
+            const missionStatus = {}, missionIssues = {};
+            const document = { getElementById: id => ({missionStatus, missionIssues})[id] };
+            function check(data, label, issues = '') {
+              renderMissionStatus(data);
+              assert.equal(missionStatus.textContent, label);
+              assert.equal(missionIssues.textContent, issues);
+            }
+            const searching = {mission_state:'SEARCHING', vision:{box_hits:1},
+              qr:{live_qr_code:'11', decoded_text:'unvalidated'},
+              qr_batch_status:{verification_status:'SUCCESS_SINGLE_IMAGE', decoded_payload:'12'}};
+            check(searching, 'SEARCHING');
+            check({...searching, vision:{box_confirmed:true}}, 'BOX DETECTED');
+            check({mission_state:'BOX_DETECTED'}, 'BOX DETECTED');
+            const scan = {mission_state:'QR_SCANNING', qr_batch_status:{
+              capture_trigger_state:'CAPTURING', capture_diag:{scan_in_progress:false}}};
+            check(scan, 'QR SCANNING');
+            scan.qr_batch_status.capture_diag.scan_in_progress = true;
+            check({...scan, qr:{last_gate:'NO_FRAME', qr_attempts:1}}, 'CAPTURING IMAGES');
+            check({mission_state:'RESULT_VALIDATION'}, 'VALIDATING QR');
+            check({mission_state:'RTL', qr:{two_digit_code:'07'}, readiness:{battery_ok:false}},
+                  'QR 07', 'BATTERY');
+            check({mission_state:'RETURN_OR_LAND', qr:{last_gate:'NO_CONSENSUS', qr_attempts:2}},
+                  'RETURN OR LAND', 'QR NOT READ');
+            check({mission_state:'SELF_CHECK', readiness:{gps_ok:false, camera_ok:false, geofence_ok:false}},
+                  'SELF CHECK', 'GEOFENCE / GPS / CAMERA');
+            check({mission_state:'SEARCHING', vision:{box_confirmed:true},
+                   inspection_rejected:{reason:'No safe direct inspection viewpoint inside geofence'}},
+                  'SEARCHING', 'GEOFENCE');
+            check({mission_state:'FAILSAFE', flight_metrics:{boundary_inhibit:true}}, 'FAILSAFE', 'GEOFENCE');
+            check(null, 'STATUS UNAVAILABLE');
+        """).encode(), check=True)
 
     def test_geofence_parser_supports_circle_diameter_polygon_and_clickable_grid(self) -> None:
         c_def, orig1 = parse_geofence_payload({"shape": "circle", "center_lat": 12.9716, "center_lon": 77.5946, "diameter_m": 60.0})
@@ -521,12 +554,11 @@ class WebGcsUnitAndIntegrationTest(unittest.TestCase):
             gcs = WebGcsServer(mgr, mis, host="127.0.0.1", port=0)
             gcs.start()
             try:
-                gcs.preview_buffer.publish_jpeg(b"\xff\xd8\xff\xe0TEST_JPEG\xff\xd9")
                 addr = gcs.server_address
                 assert addr is not None
                 base_url = f"http://127.0.0.1:{addr[1]}"
 
-                # 1. Offline HTML page + snapshot check (no external URLs)
+                # 1. Offline HTML page + retired preview routes (no external URLs)
                 html_code, html_bytes = _http_get_bytes(f"{base_url}/")
                 self.assertEqual(html_code, 200)
                 html = html_bytes.decode("utf-8")
@@ -543,9 +575,18 @@ class WebGcsUnitAndIntegrationTest(unittest.TestCase):
                 self.assertNotIn("https://", html)
                 self.assertNotIn("http://", html)
 
-                snap_code, snap_bytes = _http_get_bytes(f"{base_url}/snapshot.jpg")
-                self.assertEqual(snap_code, 200)
-                self.assertTrue(snap_bytes.startswith(b"\xff\xd8\xff"))
+                self.assertIn('id="missionStatus"', html)
+                self.assertNotIn("camImg", html)
+                self.assertNotIn("/stream.mjpg", html)
+                self.assertNotIn("refreshStream", html)
+                self.assertFalse(hasattr(gcs, "preview_buffer"))
+                for path in ("/stream.mjpg", "/snapshot.jpg"):
+                    with self.assertRaises(urllib.error.HTTPError) as error:
+                        _http_get_bytes(base_url + path)
+                    self.assertEqual(error.exception.code, 404)
+                    error.exception.close()
+                _, snapshot = _http_json(base_url + "/api/status")
+                self.assertNotIn("stream_fps", snapshot["vision"])
 
                 # 2. Apply geofence from clickable map grid -> transitions SELF_CHECK -> READY
                 code, res = _http_json(
@@ -1265,7 +1306,8 @@ class WebGcsUnitAndIntegrationTest(unittest.TestCase):
                     "mainTabLogs",
                     "chkRings",
                     "btnMapCenter",
-                    "toggleCamFullscreen",
+                    "missionStatus",
+                    "missionIssues",
                 ):
                     self.assertIn(token, html)
                 self.assertNotIn("https://", html)
@@ -1495,7 +1537,12 @@ class WebGcsUnitAndIntegrationTest(unittest.TestCase):
                     f"{base_url}/api/geofence",
                     {"shape": "grid_cells", "cell_size_m": 5, "cells": [[r, c] for r in range(-2, 2) for c in range(-2, 2)]},
                 )
-                with mock.patch.object(gcs, "_get_pi_health", return_value=parse_vcgencmd_throttled("throttled=0x0")):
+                healthy_disk = mock.Mock(total=100 * 1024**3, used=50 * 1024**3, free=50 * 1024**3)
+                full_disk = mock.Mock(total=100 * 1024**3, used=95 * 1024**3, free=5 * 1024**3)
+                with (
+                    mock.patch.object(gcs, "_get_pi_health", return_value=parse_vcgencmd_throttled("throttled=0x0")),
+                    mock.patch("mission.mission_manager.shutil.disk_usage", return_value=healthy_disk),
+                ):
                     _, st_go = _http_json(f"{base_url}/api/status")
                 pf = st_go["preflight"]
                 expected_ids = [
@@ -1515,10 +1562,22 @@ class WebGcsUnitAndIntegrationTest(unittest.TestCase):
                 self.assertTrue(pf["overall_go"], pf)
                 self.assertEqual(pf["go_count"], 11)
 
-                with mock.patch.object(
-                    gcs,
-                    "_get_pi_health",
-                    return_value={"cpu_percent": 20.0, "temp_c": 45.0, "under_voltage_now": True, "throttled_hex": "0x50005", "power_ok": False},
+                with (
+                    mock.patch.object(gcs, "_get_pi_health", return_value=parse_vcgencmd_throttled("throttled=0x0")),
+                    mock.patch("mission.mission_manager.shutil.disk_usage", return_value=full_disk),
+                ):
+                    _, st_disk = _http_json(f"{base_url}/api/status")
+                    by_id_disk = {c["id"]: c for c in st_disk["preflight"]["checks"]}
+                    self.assertFalse(st_disk["preflight"]["overall_go"])
+                    self.assertFalse(by_id_disk["disk_space"]["go"])
+
+                with (
+                    mock.patch.object(
+                        gcs,
+                        "_get_pi_health",
+                        return_value={"cpu_percent": 20.0, "temp_c": 45.0, "under_voltage_now": True, "throttled_hex": "0x50005", "power_ok": False},
+                    ),
+                    mock.patch("mission.mission_manager.shutil.disk_usage", return_value=healthy_disk),
                 ):
                     _, st_uv = _http_json(f"{base_url}/api/status")
                     by_id = {c["id"]: c for c in st_uv["preflight"]["checks"]}
@@ -1526,7 +1585,8 @@ class WebGcsUnitAndIntegrationTest(unittest.TestCase):
                     self.assertFalse(by_id["no_under_voltage"]["go"])
 
                 self.store.handle_message(FakeMavMsg("LOCAL_POSITION_NED", time_boot_ms=3000, x=50.0, y=0.0, z=0.0, vx=0, vy=0, vz=0))
-                _, st_out = _http_json(f"{base_url}/api/status")
+                with mock.patch("mission.mission_manager.shutil.disk_usage", return_value=healthy_disk):
+                    _, st_out = _http_json(f"{base_url}/api/status")
                 by_id_out = {c["id"]: c for c in st_out["preflight"]["checks"]}
                 self.assertFalse(by_id_out["drone_inside_fence"]["go"])
             finally:

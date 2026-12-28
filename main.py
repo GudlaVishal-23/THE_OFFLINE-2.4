@@ -14,8 +14,6 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import logging
-import math
-import re
 import secrets
 import signal
 import sys
@@ -39,13 +37,13 @@ from flight.pixhawk_connection import PixhawkConnection, PixhawkConnectionError
 from flight.telemetry import TelemetryService, TelemetryStore
 from mission.mission_manager import MissionManager
 from mission.mission_states import MissionState
-from mission.qr_payload_parser import extract_two_digit_code, load_qr_rule
+from mission.qr_payload_parser import load_qr_rule
 from mission.qr_trial import trial_settings
 from mission.result_logger import ResultLogger
 from mission.start_button import StartButtonListener
 from mission.status_indicator import StatusIndicator
 from mission.web_gcs import WebGcsServer, inspect_offline_tiles
-from navigation.boundary_manager import BoundaryError, BoundaryManager, load_boundary_definition
+from navigation.boundary_manager import BoundaryManager, load_boundary_definition
 from navigation.geo import GeoOrigin, estimate_ekf_origin
 from navigation.search_planner import SearchPlanner
 from vision.box_detection import BoxConfirmationTracker, BoxDetectionError, create_box_detector, load_camera_calibration
@@ -371,7 +369,6 @@ def run_mission_app(
             web_gcs = WebGcsServer(
                 mission_manager=manager,
                 config=settings.mission,
-                reserve_voltage_v=settings.safety.min_battery_voltage_v,
                 port=gcs_port,
                 tiles_dir=settings.project_root / "data" / "map_tiles",
             )
@@ -435,22 +432,6 @@ def main(argv: list[str] | None = None) -> int:
     if args.qr_trial:
         if secondary["boundary"].get("shape") != "circle":
             pending.append("QR trial needs a saved circle with a surveyed center and radius.")
-        elif settings.navigation.boundary_margin_m is not None:
-            try:
-                definition = load_boundary_definition(settings.project.boundary_config)
-                if not math.isfinite(definition.circle_radius_m or 0):
-                    raise ConfigError("Trial circle radius must be finite.")
-                BoundaryManager(definition, margin_m=settings.navigation.boundary_margin_m, origin=None)
-            except (BoundaryError, ConfigError, ValueError) as exc:
-                pending.append(str(exc))
-        try:
-            rule = load_qr_rule(settings.project.qr_rule_config)
-            if rule.regex and re.compile(rule.regex).groups < rule.capture_group:
-                pending.append("QR capture group is missing from the extraction rule.")
-            elif rule.regex and rule.example_payload is not None:
-                extract_two_digit_code(rule.example_payload, rule)
-        except (ConfigError, ValueError) as exc:
-            pending.append(str(exc))
         try:
             calib = load_camera_calibration(settings.project.camera_calib_config)
             if calib is None or (calib.image_width, calib.image_height) != (
@@ -483,7 +464,7 @@ def main(argv: list[str] | None = None) -> int:
                     f"Offline map tiles WARNING: 0 tiles in {tile_info['tiles_dir']} "
                     "(gitignored; run cache_offline_tiles.py on laptop and scp to Pi)."
                 )
-            return 0
+            return 2 if args.validate_ready and pending else 0
         finally:
             close_logging()
 

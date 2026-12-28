@@ -6,6 +6,7 @@ import json
 import math
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 try:
@@ -80,6 +81,12 @@ class QrPayloadParserTest(unittest.TestCase):
                 load_qr_rule(bad_path)
 
 
+class StubFrame(str):
+    """Named input for fake variants, with the scanner's image metadata."""
+    shape = (1, 1)
+    size = 1
+
+
 class QrScannerAndPpmTest(unittest.TestCase):
     """Verify pyzbar-first / OpenCV fallback, variant order, burst voting, and PPM geometry."""
 
@@ -87,6 +94,15 @@ class QrScannerAndPpmTest(unittest.TestCase):
         self.settings = load_settings("config/settings.json")
         self.vis_cfg = self.settings.vision
         self.cam_cfg = self.settings.camera
+
+    def _scanner(self, **kwargs):
+        # Exercise only the requested backends regardless of optional local packages.
+        backend_patch = patch.multiple("vision.qr_scanner", zxingcpp=None, pyzbar=None)
+        backend_patch.start()
+        self.addCleanup(backend_patch.stop)
+        scanner = QRScanner(self.vis_cfg, **kwargs)
+        scanner._wechat_detector = None
+        return scanner
 
     @staticmethod
     def _dummy_variants(_image: object, _cfg: object) -> list[tuple[str, object, float]]:
@@ -100,7 +116,7 @@ class QrScannerAndPpmTest(unittest.TestCase):
     @unittest.skipUnless(hasattr(cv2, "QRCodeEncoder_create"), "Requires OpenCV QR encoder")
     def test_opencv_recovers_tight_dim_and_perspective_labels(self):
         # Force the OpenCV-only fallback even on systems with ZBar and ZXing.
-        scanner = QRScanner(self.vis_cfg, zxing_decoder=lambda _: [], pyzbar_decoder=lambda _: [])
+        scanner = self._scanner()
         symbol = cv2.QRCodeEncoder_create().encode("42")[2:-2, 2:-2]
         tight = np.repeat(np.repeat(symbol, 5, axis=0), 5, axis=1)
         dim = cv2.GaussianBlur((tight/18 + 100).astype(np.uint8), (5, 5), .8)
@@ -134,13 +150,12 @@ class QrScannerAndPpmTest(unittest.TestCase):
             calls.append(("opencv", img))
             return []
 
-        scanner = QRScanner(
-            self.vis_cfg,
+        scanner = self._scanner(
             variant_builder=self._dummy_variants,
             pyzbar_decoder=fake_pyzbar,
             opencv_decoder=fake_opencv,
         )
-        res = scanner.scan_frame("dummy")
+        res = scanner.scan_frame(StubFrame("dummy"))
         self.assertIsNotNone(res)
         assert res is not None
         self.assertEqual(res.payload, "TARGET-42")
@@ -149,25 +164,20 @@ class QrScannerAndPpmTest(unittest.TestCase):
         # Should stop at clahe without running upscale or otsu
         self.assertEqual(
             calls,
-            [("pyzbar", "img_gray"), ("opencv", "img_gray"), ("pyzbar", "img_clahe")],
+            [("pyzbar", "img_gray"), ("pyzbar", "img_clahe")],
         )
 
     def test_opencv_fallback_and_upscale_coordinate_rescaling(self) -> None:
-        def fake_pyzbar(_img: object) -> list[tuple[str, tuple[int, int, int, int] | None, list[tuple[int, int]]]]:
-            return []
-
         def fake_opencv(img: object) -> list[tuple[str, tuple[int, int, int, int] | None, list[tuple[int, int]]]]:
             if img == "img_upscale":
                 return [("ID-88", (100, 200, 80, 80), [(100, 200), (180, 280)])]
             return []
 
-        scanner = QRScanner(
-            self.vis_cfg,
+        scanner = self._scanner(
             variant_builder=self._dummy_variants,
-            pyzbar_decoder=fake_pyzbar,
             opencv_decoder=fake_opencv,
         )
-        res = scanner.scan_frame("dummy")
+        res = scanner.scan_frame(StubFrame("dummy"))
         self.assertIsNotNone(res)
         assert res is not None
         self.assertEqual(res.decoder, "opencv")
@@ -207,13 +217,12 @@ class QrScannerAndPpmTest(unittest.TestCase):
                 return [("NOISE-00", None, [])]
             return []
 
-        scanner = QRScanner(
-            self.vis_cfg,
+        scanner = self._scanner(
             variant_builder=fake_variants,
             pyzbar_decoder=fake_pyzbar,
             opencv_decoder=lambda _: [],
         )
-        burst = decode_burst(seq, scanner, min_votes=3)
+        burst = decode_burst([StubFrame(name) for name in seq], scanner, min_votes=3)
         self.assertTrue(burst.consensus_reached)
         self.assertEqual(burst.confirmed_payload, "PAYLOAD-07")
         self.assertEqual(burst.votes, 3)
@@ -256,6 +265,7 @@ class QrScannerAndPpmTest(unittest.TestCase):
 
     def test_scan_roi_crops_and_maps_coordinates_to_full_frame(self) -> None:
         class FakeImage:
+            size = 1000 * 1200 * 3
             shape = (1000, 1200, 3)
 
             def __getitem__(self, slices: tuple[slice, slice]) -> "FakeImage":
@@ -270,8 +280,7 @@ class QrScannerAndPpmTest(unittest.TestCase):
         def fake_pyzbar(_img: object) -> list[tuple[str, tuple[int, int, int, int] | None, list[tuple[int, int]]]]:
             return [("ROI-55", (10, 15, 40, 40), [(10, 15), (50, 55)])]
 
-        scanner = QRScanner(
-            self.vis_cfg,
+        scanner = self._scanner(
             variant_builder=fake_variants,
             pyzbar_decoder=fake_pyzbar,
             opencv_decoder=lambda _: [],
@@ -298,14 +307,13 @@ class QrScannerAndPpmTest(unittest.TestCase):
             calls.append(f"pyzbar:{img}")
             return [("ZB-19", None, [])]
 
-        scanner = QRScanner(
-            self.vis_cfg,
+        scanner = self._scanner(
             variant_builder=self._dummy_variants,
             pyzbar_decoder=fake_pyzbar,
             opencv_decoder=lambda img: calls.append(f"cv:{img}") or [],
             zxing_decoder=fake_zxing,
         )
-        res = scanner.scan_frame("dummy")
+        res = scanner.scan_frame(StubFrame("dummy"))
         self.assertIsNotNone(res)
         assert res is not None
         self.assertEqual(res.decoder, "zxingcpp")
@@ -334,8 +342,7 @@ class QrScannerAndPpmTest(unittest.TestCase):
         self.assertEqual(warped.shape, (240, 240))
 
         # Blur check rejects uniform crop in scan_roi without crashing
-        scanner = QRScanner(
-            self.vis_cfg,
+        scanner = self._scanner(
             pyzbar_decoder=lambda _: [("SHOULD_NOT_DECODE", None, [])],
             opencv_decoder=lambda _: [],
             zxing_decoder=lambda _: [],

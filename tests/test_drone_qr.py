@@ -8,7 +8,7 @@ np = pytest.importorskip("numpy")
 
 from core.config_loader import load_settings
 from vision.drone_qr import DroneQR, checked_quad, warp
-from vision.qr_scanner import QRScanner, trace_decode
+from vision.qr_scanner import QRDecodeResult, QRScanner, trace_decode
 
 CFG = load_settings().vision
 
@@ -58,6 +58,39 @@ def test_localize_warp_and_read(payload):
     assert abs(stats["short_px"]-126)<4
     assert min(x for x,y in result.polygon)>90
     assert trace.warped.shape == (360,360)
+
+
+@pytest.mark.parametrize("mode", ["hit", "miss", "conflict"])
+def test_small_native_patch_before_rectification(monkeypatch, mode):
+    worker = DroneQR(CFG, Mock())
+    worker.locator = Mock()
+    worker.locator.detect.return_value = [SimpleNamespace(bbox=(40, 40, 20, 20), confidence=.9)]
+    quad = np.float32([[7, 7], [26, 7], [26, 26], [7, 26]])
+    detector = Mock()
+    detector.detect.return_value = True, quad
+    monkeypatch.setattr(cv2, "QRCodeDetector", lambda: detector)
+    calls = []
+
+    def decode(image, **kwargs):
+        calls.append(image.shape)
+        if image.shape == (100, 100):
+            return None
+        if image.shape == (34, 34):
+            if mode == "miss":
+                return None
+            trace.conflict = mode == "conflict"
+        return QRDecodeResult("09", "test", "gray", None, quad.astype(int).tolist())
+
+    worker.scanner.scan_frame.side_effect = decode
+    with trace_decode() as trace:
+        result = worker.scan(np.zeros((100, 100), np.uint8), trace, {})
+    assert calls == [(100, 100), (34, 34)] + ([(360, 360)] if mode == "miss" else [])
+    assert trace.warped.shape == (360, 360)
+    if mode == "conflict":
+        assert result is None
+    else:
+        assert result.payload == "09"
+        assert tuple(result.polygon[0]) == (40, 40)
 
 
 def test_deadline_does_not_start_detector():

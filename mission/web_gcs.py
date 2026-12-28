@@ -3,10 +3,6 @@
 Architecture & safety design:
 - Serves a 100% offline HTML5 + Canvas + JS interface from the Pi over local Wi-Fi
   (zero internet requests, zero external scripts/CDNs/map tiles).
-- Video stream uses a 1-slot "drop-oldest" preview buffer resized to a compact
-  width (default 400 px, quality 55, capped at 5 fps) in its own low-priority
-  daemon encoder thread. It NEVER blocks the camera capture thread, OpenCV vision
-  worker, or 10 Hz MAVLink flight-control loop, and avoids TCP bufferbloat lag.
 - Telemetry, mission state, coverage cells, and lawnmower plan updates use a small
   read-only JSON endpoint (``/api/status``).
 - Operator actions are strictly safety-gated:
@@ -37,11 +33,6 @@ from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlparse
 
-try:
-    import cv2
-except ImportError:  # pragma: no cover - installed via apt python3-opencv on Pi
-    cv2 = None
-
 from core.config_loader import MissionConfig
 from mission.mission_manager import MissionManager
 from mission.qr_payload_parser import QRPayloadParseError, QrRuleConfig, extract_two_digit_code
@@ -50,7 +41,6 @@ from mission.web_launch import LAUNCH_COMMANDS
 from navigation.boundary_manager import BoundaryDefinition, BoundaryError
 from navigation.geo import GeoOrigin, local_ne_to_gps, validate_lat_lon
 from navigation.grid_geofence import GridGeofenceError, grid_cells_to_boundary_definition
-from vision.recorder import RecordedFrameData, annotate_mission_frame
 
 LOGGER = logging.getLogger(__name__)
 
@@ -309,134 +299,6 @@ def _extract_grid_origin(
     )
 
 
-class LatestPreviewBuffer:
-    """1-slot drop-oldest JPEG encoder/buffer eliminating wireless TCP video backlog."""
-
-    def __init__(
-        self,
-        fps: float = 5.0,
-        jpeg_quality: int = 55,
-        max_width: int = 400,
-        reserve_voltage_v: float | None = None,
-        cv2_mod: Any = None,
-    ) -> None:
-        self._min_interval_s = 1.0 / max(0.5, float(fps))
-        self._jpeg_quality = max(10, min(100, int(jpeg_quality)))
-        self._max_width = max(160, int(max_width))
-        self._reserve_voltage_v = reserve_voltage_v
-        self._cv2 = cv2 if cv2_mod is None else cv2_mod
-
-        self._pending_lock = threading.Lock()
-        self._pending_packet: RecordedFrameData | None = None
-        self._wake_event = threading.Event()
-        self._stop_event = threading.Event()
-        self._thread: threading.Thread | None = None
-
-        self._cond = threading.Condition()
-        self._latest_jpeg: bytes | None = None
-        self._seq: int = 0
-        self._last_encode_mono: float = 0.0
-        self._stream_fps: float = 0.0
-
-    @property
-    def stream_fps(self) -> float:
-        """Smoothed actual MJPEG encode rate (FPS)."""
-        return round(self._stream_fps, 1)
-
-    def start(self) -> None:
-        """Start background JPEG encoding thread."""
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._stop_event.clear()
-        self._thread = threading.Thread(target=self._encode_loop, name="web-gcs-preview", daemon=True)
-        self._thread.start()
-
-    def stop(self) -> None:
-        """Stop background encoder and wake any streaming clients."""
-        self._stop_event.set()
-        self._wake_event.set()
-        if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=1.5)
-        self._thread = None
-        with self._cond:
-            self._cond.notify_all()
-
-    def submit_packet(self, packet: RecordedFrameData) -> None:
-        """Overwrite single pending frame slot in ~1 microsecond; never blocks caller."""
-        with self._pending_lock:
-            self._pending_packet = packet
-        self._wake_event.set()
-
-    def publish_jpeg(self, jpeg_bytes: bytes) -> None:
-        """Directly publish pre-encoded JPEG bytes (useful in unit tests/benchmarks)."""
-        with self._cond:
-            self._latest_jpeg = jpeg_bytes
-            self._seq += 1
-            self._cond.notify_all()
-
-    def get_latest(self) -> tuple[int, bytes | None]:
-        """Return ``(sequence_id, latest_jpeg_bytes)`` without blocking."""
-        with self._cond:
-            return (self._seq, self._latest_jpeg)
-
-    def wait_next(self, last_seq: int, timeout_s: float = 1.0) -> tuple[int, bytes | None]:
-        """Wait until a newer JPEG sequence arrives or timeout expires."""
-        with self._cond:
-            if self._seq == last_seq and not self._stop_event.is_set():
-                self._cond.wait(timeout=timeout_s)
-            return (self._seq, self._latest_jpeg)
-
-    def _encode_loop(self) -> None:
-        while not self._stop_event.is_set():
-            if not self._wake_event.wait(timeout=0.5):
-                continue
-            self._wake_event.clear()
-            if self._stop_event.is_set():
-                break
-
-            now = time.monotonic()
-            rem = self._min_interval_s - (now - self._last_encode_mono)
-            if rem > 0.002:
-                self._stop_event.wait(rem)
-                if self._stop_event.is_set():
-                    break
-
-            with self._pending_lock:
-                pkt = self._pending_packet
-                self._pending_packet = None
-            if pkt is None or self._cv2 is None:
-                continue
-
-            try:
-                canvas = annotate_mission_frame(
-                    pkt,
-                    reserve_voltage_v=self._reserve_voltage_v,
-                    cv2_mod=self._cv2,
-                )
-                h, w = int(canvas.shape[0]), int(canvas.shape[1])
-                if w > self._max_width and w > 0:
-                    new_w = self._max_width
-                    new_h = max(60, int(round(h * (new_w / float(w)))))
-                    canvas = self._cv2.resize(canvas, (new_w, new_h), interpolation=self._cv2.INTER_AREA)
-
-                ok, buf = self._cv2.imencode(
-                    ".jpg",
-                    canvas,
-                    [int(self._cv2.IMWRITE_JPEG_QUALITY), self._jpeg_quality],
-                )
-                if ok:
-                    done_m = time.monotonic()
-                    if self._last_encode_mono > 0.0:
-                        dt = done_m - self._last_encode_mono
-                        if dt > 0.005:
-                            inst_fps = min(60.0, 1.0 / dt)
-                            self._stream_fps = inst_fps if self._stream_fps <= 0.0 else (0.75 * self._stream_fps + 0.25 * inst_fps)
-                    self._last_encode_mono = done_m
-                    self.publish_jpeg(buf.tobytes())
-            except Exception:
-                LOGGER.exception("Error encoding Web GCS low-latency preview frame.")
-
-
 _TILE_PATH_RE = re.compile(r"^/tiles/(\d{1,2})/(\d{1,7})/(\d{1,7})(?:\.(?:png|jpg|jpeg))?$")
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _DEFAULT_TILES_DIR = _REPO_ROOT / "data" / "map_tiles"
@@ -529,33 +391,23 @@ def resolve_tiles_dir(tiles_dir: str | Path | None) -> Path:
 
 
 class WebGcsServer:
-    """Non-blocking offline HTTP + MJPEG Ground Control Server hosted by the Pi."""
+    """Non-blocking offline HTTP Ground Control Server hosted by the Pi."""
 
     def __init__(
         self,
         mission_manager: MissionManager,
         config: MissionConfig,
-        reserve_voltage_v: float | None = None,
         host: str | None = None,
         port: int | None = None,
-        cv2_mod: Any = None,
         tiles_dir: str | Path | None = None,
     ) -> None:
         self._manager = mission_manager
-        self._config = config
         self._host = host if host is not None else config.web_gcs_host
         self._port = int(port if port is not None else config.web_gcs_port)
         self._tiles_dir = resolve_tiles_dir(tiles_dir)
         self._tile_info_lock = threading.Lock()
         self._tile_info_cache: dict[str, Any] | None = None
         self._tile_info_mono: float = 0.0
-        self._preview = LatestPreviewBuffer(
-            fps=config.web_gcs_fps,
-            jpeg_quality=config.web_gcs_jpeg_quality,
-            max_width=config.web_gcs_max_width,
-            reserve_voltage_v=reserve_voltage_v,
-            cv2_mod=cv2_mod,
-        )
         self._httpd: ThreadingHTTPServer | None = None
         self._server_thread: threading.Thread | None = None
         self._started = False
@@ -573,15 +425,6 @@ class WebGcsServer:
             return None
         addr = self._httpd.server_address
         return (str(addr[0]), int(addr[1]))
-
-    @property
-    def preview_buffer(self) -> LatestPreviewBuffer:
-        """Expose underlying 1-slot low-latency JPEG preview buffer."""
-        return self._preview
-
-    def submit_frame(self, packet: RecordedFrameData) -> None:
-        """Non-blocking callback passed into ``MissionManager.set_preview_callback``."""
-        self._preview.submit_packet(packet)
 
     def _refresh_tile_inventory(self, force: bool = False) -> dict[str, Any]:
         now = time.monotonic()
@@ -658,7 +501,7 @@ class WebGcsServer:
             return dict(self._pi_health_cache)
 
     def start(self) -> None:
-        """Start background preview encoder and HTTP server thread."""
+        """Start background HTTP server thread."""
         if self._started:
             return
         tile_summary = self._refresh_tile_inventory(force=True)
@@ -679,9 +522,6 @@ class WebGcsServer:
                 "run cache_offline_tiles.py on laptop and scp data/map_tiles to Pi).",
                 tile_summary["tiles_dir"],
             )
-
-        self._preview.start()
-        self._manager.set_preview_callback(self.submit_frame)
 
         gcs = self
 
@@ -764,8 +604,6 @@ class WebGcsServer:
                         snap_out["map"]["tiles_meta"] = tile_inv["tiles_meta"]
                         snap_out["map"]["tiles_covers_drone"] = tile_inv["tiles_covers_drone"]
                         snap_out["map"]["tiles_distance_km"] = tile_inv["tiles_distance_km"]
-                    if isinstance(snap_out.get("vision"), dict):
-                        snap_out["vision"]["stream_fps"] = gcs._preview.stream_fps
                     sys_health = gcs._get_pi_health()
                     snap_out["system"] = sys_health
                     base_pf = snap_out.pop("preflight_base", [])
@@ -793,42 +631,6 @@ class WebGcsServer:
                     self.send_error(HTTPStatus.NOT_FOUND)
                     return
 
-                if path == "/snapshot.jpg":
-                    _, jpg = gcs._preview.get_latest()
-                    if jpg is None:
-                        self.send_error(HTTPStatus.SERVICE_UNAVAILABLE, "No frame available yet.")
-                        return
-                    self.send_response(HTTPStatus.OK)
-                    self.send_header("Content-Type", "image/jpeg")
-                    self.send_header("Cache-Control", "no-store")
-                    self.send_header("Content-Length", str(len(jpg)))
-                    self.end_headers()
-                    self.wfile.write(jpg)
-                    return
-
-                if path == "/stream.mjpg":
-                    self.send_response(HTTPStatus.OK)
-                    self.send_header("Age", "0")
-                    self.send_header("Cache-Control", "no-cache, no-store, private")
-                    self.send_header("Pragma", "no-cache")
-                    self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=FRAME")
-                    self.end_headers()
-                    last_seq = -1
-                    try:
-                        while gcs._started:
-                            seq, jpg = gcs._preview.wait_next(last_seq, timeout_s=1.0)
-                            if jpg is None or seq == last_seq:
-                                continue
-                            last_seq = seq
-                            self.wfile.write(b"--FRAME\r\n")
-                            self.wfile.write(b"Content-Type: image/jpeg\r\n")
-                            self.wfile.write(f"Content-Length: {len(jpg)}\r\n\r\n".encode("ascii"))
-                            self.wfile.write(jpg)
-                            self.wfile.write(b"\r\n")
-                            self.wfile.flush()
-                    except (BrokenPipeError, ConnectionResetError, OSError):
-                        return
-                    return
 
                 self.send_error(HTTPStatus.NOT_FOUND)
 
@@ -925,18 +727,14 @@ class WebGcsServer:
         self._server_thread.start()
         bound = self.server_address
         LOGGER.info(
-            "Offline Web GCS started at http://%s:%d (fps=%.1f, width<=%dpx, q=%d)",
+            "Offline Web GCS started at http://%s:%d",
             bound[0] if bound else self._host,
             bound[1] if bound else self._port,
-            self._config.web_gcs_fps,
-            self._config.web_gcs_max_width,
-            self._config.web_gcs_jpeg_quality,
         )
 
     def stop(self) -> None:
-        """Stop HTTP server, detach preview callback, and close preview buffer."""
+        """Stop the HTTP server."""
         self._started = False
-        self._manager.set_preview_callback(None)
         if self._httpd is not None:
             try:
                 self._httpd.shutdown()
@@ -947,4 +745,3 @@ class WebGcsServer:
         if self._server_thread is not None and self._server_thread.is_alive():
             self._server_thread.join(timeout=1.5)
         self._server_thread = None
-        self._preview.stop()

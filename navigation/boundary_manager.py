@@ -40,13 +40,16 @@ class BoundaryDefinition:
 
 def load_boundary_definition(path: str | Path = "config/boundary.json") -> BoundaryDefinition:
     """Load and validate ``config/boundary.json``, failing loudly if TODOs are unset."""
-    raw = load_json_file(Path(path))
+    return parse_boundary_definition(load_json_file(Path(path)), path)
+
+
+def parse_boundary_definition(raw: dict[str, Any], path: str | Path) -> BoundaryDefinition:
+    """Validate the same JSON snapshot used by the readiness check."""
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{path} must be an object.")
     shape = raw.get("shape")
     if shape is None:
-        raise ConfigError(
-            f"Search boundary is not configured yet ({path} -> 'shape' is null). "
-            "Set 'shape' to 'polygon' or 'circle' and fill in competition GPS coordinates."
-        )
+        raise ConfigError("boundary.shape is unset. Choose 'polygon' or 'circle'.")
     if not isinstance(shape, str) or shape.strip().lower() not in {"polygon", "circle"}:
         raise ConfigError(f"'{path}' -> 'shape' must be 'polygon' or 'circle', got {shape!r}.")
 
@@ -64,12 +67,16 @@ def load_boundary_definition(path: str | Path = "config/boundary.json") -> Bound
             ):
                 raise ConfigError(f"'{path}' -> polygon vertex {idx} must be [lat_deg, lon_deg].")
             lat, lon = float(pt[0]), float(pt[1])
-            validate_lat_lon(lat, lon)
+            try:
+                validate_lat_lon(lat, lon)
+            except ValueError as exc:
+                raise ConfigError(f"{path} -> polygon.vertices[{idx}]: {exc}") from exc
             verts.append((lat, lon))
         if len(verts) >= 2 and verts[0] == verts[-1]:
             verts.pop()
-        if len(verts) < 3:
-            raise ConfigError(f"'{path}' -> polygon requires at least 3 distinct vertices.")
+        if len(verts) < 3 or len(set(verts)) != len(verts):
+            raise ConfigError(f"'{path}' -> polygon requires at least 3 vertices without duplicates.")
+        _validate_simple_polygon(verts)
         raw_grid = raw.get("grid_meta")
         grid_meta = raw_grid if isinstance(raw_grid, dict) else None
         return BoundaryDefinition(shape="polygon", polygon_vertices_gps=tuple(verts), grid_meta=grid_meta)
@@ -83,14 +90,35 @@ def load_boundary_definition(path: str | Path = "config/boundary.json") -> Bound
     if any(v is None or isinstance(v, bool) or not isinstance(v, (int, float)) for v in (clat, clon, radius)):
         raise ConfigError(f"'{path}' -> 'circle' requires numeric center_lat, center_lon, and radius_m.")
     clat_f, clon_f, radius_f = float(clat), float(clon), float(radius)
-    validate_lat_lon(clat_f, clon_f)
-    if radius_f <= 0:
-        raise ConfigError(f"'{path}' -> 'circle.radius_m' must be > 0.")
+    try:
+        validate_lat_lon(clat_f, clon_f)
+    except ValueError as exc:
+        raise ConfigError(f"{path} -> circle.center_lat/center_lon: {exc}") from exc
+    if not math.isfinite(radius_f) or radius_f <= 0:
+        raise ConfigError(f"'{path}' -> 'circle.radius_m' must be finite and > 0.")
     return BoundaryDefinition(
         shape="circle",
         circle_center_gps=(clat_f, clon_f),
         circle_radius_m=radius_f,
     )
+
+
+def _validate_simple_polygon(vertices: list[tuple[float, float]]) -> None:
+    """Reject crossing or touching non-adjacent edges, including collinear overlaps."""
+    def turn(a, b, c):
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+    edges = list(zip(vertices, vertices[1:] + vertices[:1]))
+    for i, (a, b) in enumerate(edges):
+        for j in range(i + 2, len(edges)):
+            if i == 0 and j == len(edges) - 1:
+                continue
+            c, d = edges[j]
+            if any(max(a[k], b[k]) < min(c[k], d[k]) or max(c[k], d[k]) < min(a[k], b[k])
+                   for k in (0, 1)):
+                continue
+            if turn(a, b, c) * turn(a, b, d) <= 0 and turn(c, d, a) * turn(c, d, b) <= 0:
+                raise ConfigError(f"polygon edges {i} and {j} intersect.")
 
 
 def point_to_segment_distance_m(

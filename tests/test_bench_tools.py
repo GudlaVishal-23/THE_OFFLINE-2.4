@@ -8,13 +8,19 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
+
+import numpy as np
 
 from core.config_loader import load_settings
 from core.logging_setup import DroneClock
+from core.runtime_lock import acquire_mission_lock, release_mission_lock
 from flight.pixhawk_connection import PixhawkConnection
 from flight.telemetry import TelemetryStore
 from tests.test_pixhawk_and_telemetry import FakeMavMsg
+from tools import bench_pipeline
 from tools.bench_failsafe_check import BenchStateTracker
+from vision.camera import CapturedFrame
 from tools.read_pixhawk_params import (
     BENCH_FAILSAFE_PARAMS,
     TELEM2_SERIAL_AND_MAV_PARAMS,
@@ -269,6 +275,165 @@ class BenchFailsafeTrackerTest(unittest.TestCase):
         line = self.tracker.format_status_line(self.store.get_snapshot())
         self.assertIn("MODE=GUIDED", line)
         self.assertIn("GPS=NO_GPS", line)
+
+
+class BenchPipelinePowerAndPerfTest(unittest.TestCase):
+    """Verify props-off Pi power/thermal monitoring and camera+detector bench measurements."""
+
+    def test_decode_vcgencmd_throttled_all_flags(self) -> None:
+        clean = bench_pipeline.decode_vcgencmd_throttled("throttled=0x0\n")
+        self.assertTrue(clean["available"])
+        self.assertEqual(clean["throttled_hex"], "0x0")
+        self.assertTrue(clean["power_ok"])
+        self.assertEqual(clean["active_warnings"], [])
+        self.assertEqual(clean["occurred_warnings"], [])
+
+        uv_thr = bench_pipeline.decode_vcgencmd_throttled("throttled=0x50005")
+        self.assertFalse(uv_thr["power_ok"])
+        self.assertTrue(uv_thr["under_voltage_now"])
+        self.assertTrue(uv_thr["throttled_now"])
+        self.assertTrue(uv_thr["under_voltage_occurred"])
+        self.assertTrue(uv_thr["throttled_occurred"])
+
+        cap_soft = bench_pipeline.decode_vcgencmd_throttled("throttled=0xa000a")
+        self.assertFalse(cap_soft["power_ok"])
+        self.assertTrue(cap_soft["freq_capped_now"])
+        self.assertTrue(cap_soft["soft_temp_limit_now"])
+        self.assertTrue(cap_soft["freq_capped_occurred"])
+        self.assertTrue(cap_soft["soft_temp_limit_occurred"])
+
+        missing = bench_pipeline.decode_vcgencmd_throttled(None)
+        self.assertFalse(missing["available"])
+        self.assertIsNone(missing["power_ok"])
+
+    def test_monitor_tracks_warning_timestamps_and_temp_peak(self) -> None:
+        seq = [
+            (51.2, "throttled=0x0"),
+            (58.4, "throttled=0x0"),
+            (68.0, "throttled=0x10001"),  # undervoltage starts at 2.0s
+            (76.5, "throttled=0x50005"),  # throttling + >=75C high_temp at 3.0s
+            (74.0, "throttled=0x50000"),  # active bits clear at 4.0s, sticky bits remain
+        ]
+        idx = {"i": 0}
+
+        def _next_temp() -> float:
+            return seq[idx["i"]][0]
+
+        def _next_thr() -> str:
+            val = seq[idx["i"]][1]
+            idx["i"] += 1
+            return val
+
+        mon = bench_pipeline.PiPowerThermalMonitor(
+            temp_warn_c=75.0,
+            temp_reader=_next_temp,
+            throttled_reader=_next_thr,
+        )
+
+        for t_s, at_start in ((0.0, True), (1.0, False), (2.0, False), (3.0, False), (4.0, False)):
+            mon.sample(t_s, at_start=at_start)
+
+        summary = mon.summary()
+        self.assertEqual(summary["samples_count"], 5)
+        self.assertEqual(summary["pi_temp_start_c"], 51.2)
+        self.assertEqual(summary["pi_temp_max_c"], 76.5)
+        self.assertEqual(summary["pi_temp_end_c"], 74.0)
+        self.assertFalse(summary["power_and_thermal_ok"])
+        self.assertEqual(summary["first_warning_s"]["under_voltage_now"], 2.0)
+        self.assertEqual(summary["first_warning_s"]["under_voltage_occurred"], 2.0)
+        self.assertEqual(summary["first_warning_s"]["throttled_now"], 3.0)
+        self.assertEqual(summary["first_warning_s"]["throttled_occurred"], 3.0)
+        self.assertEqual(summary["first_warning_s"]["high_temp"], 3.0)
+        self.assertTrue(any(ev["warning"] == "under_voltage_now" and not ev["active"] and ev["t_s"] == 4.0 for ev in summary["warning_events"]))
+
+    def test_run_benchmark_detect_mode_reports_fps_latencies_and_refuses_active_mission(self) -> None:
+        settings_path = Path("config/settings.json")
+        frame_img = np.full((480, 640, 3), 120, dtype=np.uint8)
+
+        fake_cam = mock.MagicMock()
+        fake_cam.get_status.return_value = {"backend": "fast", "measured_fps": 39.5}
+
+        def _next_frame(timeout_s: float = 0.15) -> CapturedFrame:
+            time.sleep(0.02)
+            return CapturedFrame(
+                image=frame_img,
+                timestamp_mono=time.monotonic(),
+                width=640,
+                height=480,
+                stream_mode="lores",
+                sharpness=110.0,
+            )
+
+        fake_cam.get_latest_frame.side_effect = _next_frame
+
+        temps = iter([52.0, 56.5, 57.0, 57.0])
+        thrs = iter(["throttled=0x0", "throttled=0x0", "throttled=0x10001", "throttled=0x10001"])
+
+        with (
+            mock.patch.object(bench_pipeline, "_create_camera_from_settings", return_value=fake_cam),
+            mock.patch.object(bench_pipeline, "_read_pi_temp_c", side_effect=lambda: next(temps, 57.0)),
+            mock.patch.object(bench_pipeline, "_read_vcgencmd_throttled", side_effect=lambda: next(thrs, "throttled=0x10001")),
+        ):
+            res = bench_pipeline.run_benchmark(
+                settings_path=settings_path,
+                seconds=0.6,
+                mode="detect",
+                no_camera=False,
+                detector_backend_override="classical",
+                sample_interval_s=0.25,
+            )
+
+        self.assertEqual(res["mode"], "detect")
+        self.assertIsNone(res["qr_preview"])
+        self.assertGreater(res["camera"]["frames_received"], 0)
+        self.assertGreater(res["camera"]["consumer_fps"], 0.0)
+        self.assertGreater(res["detector"]["count"], 0)
+        self.assertIn("p50_ms", res["detector"])
+        self.assertIn("p95_ms", res["detector"])
+        self.assertEqual(res["system"]["pi_temp_start_c"], 52.0)
+        self.assertEqual(res["system"]["pi_temp_max_c"], 57.0)
+        self.assertIn("under_voltage_now", res["system"]["first_warning_s"])
+        self.assertFalse(res["system"]["power_and_thermal_ok"])
+        fake_cam.open.assert_called_once()
+        fake_cam.start_stream.assert_called_once()
+        fake_cam.close.assert_called_once()
+
+        # Verify bench_pipeline refuses to start camera while main.py lock is active
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            cfg_copy = json.loads(settings_path.read_text(encoding="utf-8"))
+            cfg_copy["logging"]["log_dir"] = str(tmp_dir)
+            cfg_path = tmp_dir / "settings.json"
+            cfg_path.write_text(json.dumps(cfg_copy), encoding="utf-8")
+            lock_path = tmp_dir / "mission_active.lock"
+            acquire_mission_lock(lock_path)
+            try:
+                with self.assertRaises(RuntimeError):
+                    bench_pipeline.run_benchmark(
+                        settings_path=cfg_path,
+                        seconds=0.5,
+                        mode="detect",
+                        no_camera=False,
+                        detector_backend_override="classical",
+                    )
+            finally:
+                release_mission_lock(lock_path)
+
+        # CLI smoke test in --no-camera mode writing JSON report
+        with tempfile.TemporaryDirectory() as tmp:
+            out_json = Path(tmp) / "bench.json"
+            rc = bench_pipeline.main([
+                "--seconds", "0.5",
+                "--mode", "detect",
+                "--no-camera",
+                "--detector-backend", "classical",
+                "--json", str(out_json),
+            ])
+            self.assertEqual(rc, 0)
+            saved = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(saved["camera_backend"], "synthetic")
+            self.assertIsNotNone(saved["detector"]["p50_ms"])
+            self.assertIsNotNone(saved["detector"]["p95_ms"])
 
 
 if __name__ == "__main__":

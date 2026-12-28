@@ -450,6 +450,28 @@ def altitude_box_pixel_bounds(
     return min_side, max_side, min_area, max_area
 
 
+def _letterbox_bgr(bgr: Any, in_w: int, in_h: int) -> tuple[Any, float, int, int]:
+    """Resize directly into the model input, filling only the padding bands."""
+    frame_h, frame_w = bgr.shape[:2]
+    scale = min(in_w / frame_w, in_h / frame_h)
+    nw, nh = max(1, round(frame_w * scale)), max(1, round(frame_h * scale))
+    pad_x, pad_y = (in_w - nw) // 2, (in_h - nh) // 2
+    canvas = np.empty((in_h, in_w, 3), dtype=np.uint8)
+    if nh < in_h:
+        canvas[:pad_y] = 114
+        canvas[pad_y + nh:] = 114
+    if nw < in_w:
+        canvas[:, :pad_x] = 114
+        canvas[:, pad_x + nw:] = 114
+    dst = canvas[pad_y:pad_y + nh, pad_x:pad_x + nw]
+    if bgr.dtype == np.uint8:
+        cv2.resize(bgr, (nw, nh), dst=dst, interpolation=cv2.INTER_LINEAR)
+    else:
+        # Preserve conversion to uint8 after interpolation for non-camera inputs.
+        dst[:] = cv2.resize(bgr, (nw, nh), interpolation=cv2.INTER_LINEAR)
+    return canvas, scale, pad_x, pad_y
+
+
 class YoloNcnnBoxDetector:
     """Offline NCNN-first (with OpenCV DNN ONNX fallback) YOLO detector loaded from ``models/box_detector/``."""
 
@@ -592,13 +614,7 @@ class YoloNcnnBoxDetector:
         frame_h, frame_w = int(shape[0]), int(shape[1])
         bgr = image[:, :, :3]
         in_h, in_w = self._input_height, self._input_width
-        scale = min(float(in_w) / float(frame_w), float(in_h) / float(frame_h))
-        nw, nh = max(1, int(round(frame_w * scale))), max(1, int(round(frame_h * scale)))
-        resized = cv2.resize(bgr, (nw, nh), interpolation=cv2.INTER_LINEAR)
-        canvas = np.full((in_h, in_w, 3), 114, dtype=np.uint8)
-        pad_x = (in_w - nw) // 2
-        pad_y = (in_h - nh) // 2
-        canvas[pad_y : pad_y + nh, pad_x : pad_x + nw] = resized
+        canvas, scale, pad_x, pad_y = _letterbox_bgr(bgr, in_w, in_h)
 
         if self._backend_kind == "yolo_onnx":
             blob = cv2.dnn.blobFromImage(canvas, scalefactor=1.0 / 255.0, size=(in_w, in_h), swapRB=True, crop=False)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import io
 import json
 import tempfile
 import threading
@@ -124,8 +125,69 @@ class Stage10ConfigAndMainTest(unittest.TestCase):
         self.assertGreaterEqual(len(find_pending_competition_configs(unset_settings, secondary)), 6)
 
         self.assertEqual(app_main.main(["--check-config"]), 0)
+        self.assertEqual(app_main.main(["--check-config", "--validate-ready"]), 2)
         self.assertEqual(app_main.main(["--validate-ready"]), 2)
         self.assertEqual(app_main.main([]), 2)  # must refuse headless launch before geofence is set
+
+    def test_ready_geofence_and_qr_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = load_settings(_write_ready_temp_configs(Path(tmp)))
+            sec = load_secondary_configs(settings)
+            validate_competition_ready_config(settings, sec)
+            a, b, c, d = [0, 0], [0, .001], [.001, .001], [.001, 0]
+            polygon = {"shape": "polygon", "polygon": {"vertices": [a, b, c, d, a]}}
+            validate_competition_ready_config(settings, dict(sec, boundary=polygon))
+            for bad in ([a, b], [a, b, a, b], [a, b, [0, .002]], [a, c, b, d],
+                        [a, b, [False, 0]], [a, b, [91, 0]], [a, b, [0]], [a, b, [0, float("nan")]]):
+                with self.subTest(vertices=bad), self.assertRaisesRegex(ConfigError, "polygon|Polygon"):
+                    validate_competition_ready_config(settings, dict(sec, boundary={
+                        "shape": "polygon", "polygon": {"vertices": bad}}))
+            for key, value in (("center_lat", None), ("center_lon", 181), ("center_lat", True),
+                               ("radius_m", -1), ("radius_m", float("inf")), ("radius_m", 3)):
+                circle = dict(sec["boundary"]["circle"], **{key: value})
+                with self.subTest(circle=circle), self.assertRaisesRegex(ConfigError, "circle"):
+                    validate_competition_ready_config(settings, dict(sec, boundary={"shape": "circle", "circle": circle}))
+            for key, value in (("regex", None), ("regex", 12), ("regex", "["), ("regex", " "),
+                               ("capture_group", True), ("capture_group", 2), ("case_sensitive", 1),
+                               ("example_payload", "wrong"), ("regex", r"^COMP:(\d)")):
+                rule = dict(sec["qr_rule"], **{key: value})
+                with self.subTest(rule=rule), self.assertRaisesRegex(ConfigError, "qr_rule"):
+                    validate_competition_ready_config(settings, dict(sec, qr_rule=rule))
+
+    def test_ready_inconsistent_limits(self) -> None:
+        settings = load_settings("config/settings.json")
+        for section, key, value in (
+            ("safety", "max_altitude_m", settings.safety.min_altitude_m),
+            ("safety", "min_battery_remaining_pct", 101),
+            ("navigation", "search_speed_mps", settings.safety.max_horizontal_speed_mps + 1),
+            ("navigation", "search_altitude_m", settings.safety.max_altitude_m + 1),
+            ("mission", "qr_scan_altitude_m", settings.safety.max_altitude_m + 1),
+        ):
+            changed = dataclasses.replace(getattr(settings, section), **{key: value})
+            invalid = dataclasses.replace(settings, **{section: changed})
+            with self.subTest(key=key), self.assertRaisesRegex(ConfigError, key):
+                validate_competition_ready_config(invalid, check_secondary=False)
+
+    def test_ready_reports_multiple_blockers_before_launch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write_ready_temp_configs(Path(tmp))
+            raw = json.loads(path.read_text())
+            del raw["safety"]["max_vertical_speed_mps"]
+            raw["safety"].update(min_altitude_m=None, max_horizontal_speed_mps=float("inf"),
+                                 min_battery_voltage_v=0)
+            raw["navigation"].update(boundary_margin_m=-1, search_speed_mps=float("nan"))
+            path.write_text(json.dumps(raw))
+            path.with_name("boundary.json").write_text('{"shape":"square"}')
+            path.with_name("qr_rule.json").write_text('{}')
+            with mock.patch.object(app_main, "run_mission_app") as launch:
+                for flags in ([], ["--validate-ready"], ["--gcs-setup", "--validate-ready"]):
+                    with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                        self.assertEqual(app_main.main(["--config", str(path), *flags]), 2)
+                    for field in ("shape", "qr_rule.regex", "max_vertical_speed_mps", "min_altitude_m",
+                                  "max_horizontal_speed_mps", "min_battery_voltage_v", "boundary_margin_m",
+                                  "search_speed_mps"):
+                        self.assertIn(field, err.getvalue())
+                launch.assert_not_called()
 
     def test_self_check_refuses_ready_when_speed_or_alt_limit_null(self) -> None:
         settings = load_settings("config/settings.json")

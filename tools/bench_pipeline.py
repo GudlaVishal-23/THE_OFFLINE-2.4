@@ -18,13 +18,14 @@ from __future__ import annotations
 import argparse
 import json
 import platform
+import re
 import shutil
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 try:
     import numpy as np
@@ -36,9 +37,161 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from core.config_loader import load_settings  # noqa: E402
+from core.runtime_lock import read_active_mission_lock  # noqa: E402
 from vision.box_detection import create_box_detector, load_camera_calibration  # noqa: E402
 from vision.camera import DownwardCamera  # noqa: E402
 from vision.qr_scanner import QRScanner  # noqa: E402
+
+_THROTTLED_HEX_RE = re.compile(r"0x([0-9a-fA-F]+)")
+_THROTTLED_BITS: tuple[tuple[int, str], ...] = (
+    (0x1, "under_voltage_now"),
+    (0x2, "freq_capped_now"),
+    (0x4, "throttled_now"),
+    (0x8, "soft_temp_limit_now"),
+    (0x10000, "under_voltage_occurred"),
+    (0x20000, "freq_capped_occurred"),
+    (0x40000, "throttled_occurred"),
+    (0x80000, "soft_temp_limit_occurred"),
+)
+DEFAULT_TEMP_WARN_C = 75.0
+
+
+def decode_vcgencmd_throttled(raw_text: str | None) -> dict[str, Any]:
+    """Decode Raspberry Pi ``vcgencmd get_throttled`` bitmask into all 8 status flags."""
+    empty_flags = {name: False for _, name in _THROTTLED_BITS}
+    if not raw_text:
+        return {
+            "available": False,
+            "throttled_hex": None,
+            **empty_flags,
+            "active_warnings": [],
+            "occurred_warnings": [],
+            "power_ok": None,
+        }
+    match = _THROTTLED_HEX_RE.search(str(raw_text))
+    if match is None:
+        return {
+            "available": False,
+            "throttled_hex": None,
+            **empty_flags,
+            "active_warnings": [],
+            "occurred_warnings": [],
+            "power_ok": None,
+        }
+    mask = int(match.group(1), 16)
+    flags = {name: bool(mask & bit) for bit, name in _THROTTLED_BITS}
+    active = [name for _, name in _THROTTLED_BITS[:4] if flags[name]]
+    occurred = [name for _, name in _THROTTLED_BITS[4:] if flags[name]]
+    return {
+        "available": True,
+        "throttled_hex": f"0x{mask:x}",
+        **flags,
+        "active_warnings": active,
+        "occurred_warnings": occurred,
+        "power_ok": not (active or occurred),
+    }
+
+
+class PiPowerThermalMonitor:
+    """Periodic Raspberry Pi temperature and ``vcgencmd get_throttled`` tracker."""
+
+    def __init__(
+        self,
+        temp_warn_c: float = DEFAULT_TEMP_WARN_C,
+        temp_reader: Callable[[], float | None] | None = None,
+        throttled_reader: Callable[[], str | None] | None = None,
+    ) -> None:
+        self._temp_warn_c = float(temp_warn_c)
+        self._temp_reader = _read_pi_temp_c if temp_reader is None else temp_reader
+        self._throttled_reader = _read_vcgencmd_throttled if throttled_reader is None else throttled_reader
+        self.samples_count = 0
+        self.temp_start_c: float | None = None
+        self.temp_max_c: float | None = None
+        self.temp_end_c: float | None = None
+        self.throttled_start_raw: str | None = None
+        self.throttled_end_raw: str | None = None
+        self.throttled_start: dict[str, Any] = decode_vcgencmd_throttled(None)
+        self.throttled_end: dict[str, Any] = decode_vcgencmd_throttled(None)
+        self.first_warning_s: dict[str, float] = {}
+        self.warning_events: list[dict[str, Any]] = []
+        self._active_set: set[str] = set()
+
+    def sample(self, elapsed_s: float, *, at_start: bool = False) -> None:
+        """Read temperature and throttled state and log any newly observed warnings."""
+        t_s = round(max(0.0, float(elapsed_s)), 2)
+        temp_c = self._temp_reader()
+        raw_thr = self._throttled_reader()
+        thr = decode_vcgencmd_throttled(raw_thr)
+
+        self.samples_count += 1
+        if temp_c is not None:
+            if self.temp_start_c is None:
+                self.temp_start_c = temp_c
+            self.temp_max_c = temp_c if self.temp_max_c is None else max(self.temp_max_c, temp_c)
+            self.temp_end_c = temp_c
+        if at_start:
+            self.throttled_start_raw = raw_thr
+            self.throttled_start = thr
+        self.throttled_end_raw = raw_thr
+        self.throttled_end = thr
+
+        current_warnings: list[str] = []
+        if thr["available"]:
+            current_warnings.extend(thr["active_warnings"])
+            current_warnings.extend(thr["occurred_warnings"])
+        if temp_c is not None and temp_c >= self._temp_warn_c:
+            current_warnings.append("high_temp")
+
+        curr_set = set(current_warnings)
+        for key in current_warnings:
+            if key not in self.first_warning_s:
+                self.first_warning_s[key] = t_s
+            if key not in self._active_set:
+                self.warning_events.append(
+                    {
+                        "t_s": t_s,
+                        "warning": key,
+                        "active": True,
+                        "at_start": at_start,
+                        "throttled_hex": thr["throttled_hex"],
+                        "temp_c": temp_c,
+                    }
+                )
+        for key in sorted(self._active_set - curr_set):
+            self.warning_events.append(
+                {
+                    "t_s": t_s,
+                    "warning": key,
+                    "active": False,
+                    "at_start": False,
+                    "throttled_hex": thr["throttled_hex"],
+                    "temp_c": temp_c,
+                }
+            )
+        self._active_set = curr_set
+
+    def summary(self) -> dict[str, Any]:
+        """Return structured thermal/power telemetry and warning timestamps."""
+        thr_avail = bool(self.throttled_end.get("available"))
+        temp_ok = None if self.temp_max_c is None else (self.temp_max_c < self._temp_warn_c)
+        if not thr_avail:
+            power_and_thermal_ok: bool | None = None
+        else:
+            power_and_thermal_ok = bool(self.throttled_end.get("power_ok")) and (temp_ok is not False)
+        return {
+            "temp_warn_threshold_c": self._temp_warn_c,
+            "pi_temp_start_c": self.temp_start_c,
+            "pi_temp_max_c": self.temp_max_c,
+            "pi_temp_end_c": self.temp_end_c,
+            "vcgencmd_throttled": self.throttled_end_raw,
+            "throttled_available": thr_avail,
+            "throttled_start": self.throttled_start,
+            "throttled_end": self.throttled_end,
+            "samples_count": self.samples_count,
+            "first_warning_s": dict(self.first_warning_s),
+            "warning_events": list(self.warning_events),
+            "power_and_thermal_ok": power_and_thermal_ok,
+        }
 
 
 def _read_proc_cpu_ticks() -> tuple[int, int] | None:
@@ -114,6 +267,8 @@ def run_benchmark(
     no_camera: bool = False,
     camera_backend_override: str | None = None,
     detector_backend_override: str | None = None,
+    sample_interval_s: float = 1.0,
+    temp_warn_c: float = DEFAULT_TEMP_WARN_C,
 ) -> dict[str, Any]:
     """Run timed benchmark on the real Pi (or synthetic frames when ``no_camera=True``)."""
     settings = load_settings(settings_path)
@@ -133,6 +288,13 @@ def run_benchmark(
         )
 
     use_camera = not no_camera
+    if use_camera:
+        lock_active, lock_pid = read_active_mission_lock(settings.logging.log_dir / "mission_active.lock")
+        if lock_active:
+            raise RuntimeError(
+                f"Refusing camera bench run: MissionManager is currently running (pid={lock_pid}). Stop main.py first."
+            )
+
     run_detect = mode in {"detect", "full"}
     run_qr = mode == "full"
 
@@ -193,9 +355,12 @@ def run_benchmark(
                 qr_ms.append((time.perf_counter() - t0) * 1000.0)
             stop_ev.wait(0.25)
 
+    monitor = PiPowerThermalMonitor(temp_warn_c=temp_warn_c)
+    monitor.sample(0.0, at_start=True)
     cpu0 = _read_proc_cpu_ticks()
-    temp0 = _read_pi_temp_c()
     threads: list[threading.Thread] = []
+    sample_step_s = max(0.2, float(sample_interval_s))
+    elapsed_s = 0.0
 
     try:
         if camera is not None:
@@ -225,6 +390,7 @@ def run_benchmark(
             t_qr.start()
 
         t_start = time.monotonic()
+        next_sample_t = t_start + sample_step_s
         last_cam_ts: float | None = None
         while (time.monotonic() - t_start) < max(0.5, float(seconds)):
             if camera is not None:
@@ -242,7 +408,13 @@ def run_benchmark(
             else:
                 time.sleep(0.05)
 
+            now_m = time.monotonic()
+            if now_m >= next_sample_t:
+                monitor.sample(now_m - t_start)
+                next_sample_t = now_m + sample_step_s
+
         elapsed_s = max(1e-6, time.monotonic() - t_start)
+        monitor.sample(elapsed_s)
         cam_status = camera.get_status() if (camera is not None and hasattr(camera, "get_status")) else None
     finally:
         stop_ev.set()
@@ -261,6 +433,7 @@ def run_benchmark(
         d_tot = cpu1[1] - cpu0[1]
         cpu_pct = round(100.0 * (1.0 - (float(d_idle) / float(d_tot))), 1)
 
+    sys_summary = monitor.summary()
     result: dict[str, Any] = {
         "mode": mode,
         "duration_s": round(elapsed_s, 2),
@@ -280,36 +453,42 @@ def run_benchmark(
         "control_10hz_period_ms": summarize_ms(ctrl_period_ms),
         "system": {
             "pi_cpu_percent": cpu_pct,
-            "pi_temp_start_c": temp0,
-            "pi_temp_end_c": _read_pi_temp_c(),
-            "vcgencmd_throttled": _read_vcgencmd_throttled(),
+            **sys_summary,
         },
     }
     return result
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Benchmark camera, detector, QR, and 10 Hz control jitter.")
+    p = argparse.ArgumentParser(description="Benchmark camera, detector, QR, and Pi power/thermal status (props OFF).")
     p.add_argument("--config", default=str(REPO_ROOT / "config" / "settings.json"))
     p.add_argument("--seconds", type=float, default=15.0)
     p.add_argument("--mode", choices=("camera", "detect", "full"), default="full")
     p.add_argument("--no-camera", action="store_true", help="Use synthetic 640x480 frames instead of Picamera2")
     p.add_argument("--camera-backend", choices=("fast", "legacy"), default=None)
     p.add_argument("--detector-backend", default=None)
+    p.add_argument("--sample-interval", type=float, default=1.0, help="Seconds between Pi thermal/throttle polls")
+    p.add_argument("--temp-warn-c", type=float, default=DEFAULT_TEMP_WARN_C, help="SoC warning threshold in Celsius")
     p.add_argument("--json", dest="json_out", default=None, help="Optional path to save JSON report")
     return p.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    res = run_benchmark(
-        settings_path=Path(args.config),
-        seconds=args.seconds,
-        mode=args.mode,
-        no_camera=args.no_camera,
-        camera_backend_override=args.camera_backend,
-        detector_backend_override=args.detector_backend,
-    )
+    try:
+        res = run_benchmark(
+            settings_path=Path(args.config),
+            seconds=args.seconds,
+            mode=args.mode,
+            no_camera=args.no_camera,
+            camera_backend_override=args.camera_backend,
+            detector_backend_override=args.detector_backend,
+            sample_interval_s=args.sample_interval,
+            temp_warn_c=args.temp_warn_c,
+        )
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     text = json.dumps(res, indent=2)
     print(text)
     if args.json_out:

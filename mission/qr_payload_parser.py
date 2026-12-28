@@ -39,17 +39,18 @@ class ParsedQrPayload:
 
 def load_qr_rule(path: str | Path = "config/qr_rule.json") -> QrRuleConfig:
     """Load and validate ``config/qr_rule.json`` without guessing unset rules."""
-    raw = load_json_file(Path(path))
+    return parse_qr_rule(load_json_file(Path(path)))
+
+
+def parse_qr_rule(raw: dict) -> QrRuleConfig:
+    """Parse a rule, allowing an unset regex for disarmed setup."""
+    if not isinstance(raw, dict):
+        raise ConfigError("qr_rule must be an object.")
 
     regex_val = raw.get("regex")
     if regex_val is not None:
         if not isinstance(regex_val, str) or not regex_val.strip():
             raise ConfigError("'qr_rule.regex' must be a non-empty string or null.")
-        try:
-            re.compile(regex_val)
-        except re.error as exc:
-            raise ConfigError(f"Invalid regular expression in qr_rule.json: {exc}") from exc
-
     capture_group = raw.get("capture_group", 1)
     if isinstance(capture_group, bool) or not isinstance(capture_group, int) or capture_group < 0:
         raise ConfigError("'qr_rule.capture_group' must be a non-negative integer.")
@@ -62,12 +63,31 @@ def load_qr_rule(path: str | Path = "config/qr_rule.json") -> QrRuleConfig:
     if example is not None and not isinstance(example, str):
         raise ConfigError("'qr_rule.example_payload' must be a string or null.")
 
-    return QrRuleConfig(
+    rule = QrRuleConfig(
         regex=regex_val.strip() if isinstance(regex_val, str) else None,
         capture_group=capture_group,
         case_sensitive=case_sensitive,
         example_payload=example,
     )
+    if rule.regex:
+        validate_ready_rule(rule)
+    return rule
+
+
+def validate_ready_rule(rule: QrRuleConfig) -> None:
+    if not rule.regex or not rule.regex.strip():
+        raise ConfigError("qr_rule.regex is unset.")
+    try:
+        pattern = re.compile(rule.regex, 0 if rule.case_sensitive else re.IGNORECASE)
+    except (re.error, OverflowError, RecursionError) as exc:
+        raise ConfigError(f"Invalid qr_rule.regex: {exc}") from exc
+    if rule.capture_group > pattern.groups:
+        raise ConfigError(f"qr_rule.capture_group {rule.capture_group} missing from regex.")
+    if rule.example_payload is not None:
+        try:
+            extract_two_digit_code(rule.example_payload, rule)
+        except QRPayloadParseError as exc:
+            raise ConfigError(f"qr_rule.example_payload: {exc}") from exc
 
 
 def extract_two_digit_code(payload: str, rule: QrRuleConfig) -> ParsedQrPayload:

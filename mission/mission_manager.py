@@ -58,6 +58,7 @@ from mission.object_registry import (
 from mission.qr_payload_parser import (
     QRPayloadParseError,
     QrRuleConfig,
+    validate_ready_rule,
     extract_two_digit_code,
 )
 from mission import inspection, qr_trial
@@ -190,7 +191,6 @@ class MissionManager:
         camera_calibration: CameraCalibration | None = None,
         allow_pending_boundary: bool = False,
         allow_pending_setup: bool = False,
-        preview_callback: Callable[[RecordedFrameData], None] | None = None,
         on_heartbeat_ready: Callable[[TelemetrySnapshot], None] | None = None,
         web_launch_code: str | None = None,
     ) -> None:
@@ -281,7 +281,6 @@ class MissionManager:
         self._lock_path = lock_path if lock_path is not None else (settings.logging.log_dir / "mission_active.lock")
         self._allow_pending_setup = bool(allow_pending_setup)
         self._allow_pending_boundary = bool(allow_pending_boundary or allow_pending_setup)
-        self._preview_callback = preview_callback
         self._on_heartbeat_ready = on_heartbeat_ready
         self._heartbeat_ready_fired = False
 
@@ -543,10 +542,6 @@ class MissionManager:
                 self._status_indicator.close()
         finally:
             release_mission_lock(self._lock_path)
-
-    def set_preview_callback(self, callback: Callable[[RecordedFrameData], None] | None) -> None:
-        """Attach or detach a non-blocking Web GCS preview sink."""
-        self._preview_callback = callback
 
     def _launch_blocker(self, cmd: str, snap: TelemetrySnapshot) -> str | None:
         if self._trial or self._stop_event.is_set():
@@ -897,6 +892,7 @@ class MissionManager:
                 case_sensitive=case_sens,
                 example_payload=example_str,
             )
+            validate_ready_rule(new_rule)
 
             with self._nav_lock:
                 cur_bm = self._boundary
@@ -2024,9 +2020,11 @@ class MissionManager:
 
         # Fatal missing competition configs must fail loudly unless UI standby setup is enabled
         missing_setup: list[str] = []
-        if self._qr_rule.regex is None or not self._qr_rule.regex.strip():
+        try:
+            validate_ready_rule(self._qr_rule)
+        except ConfigError as exc:
             if not self._allow_pending_setup:
-                self._enter_failsafe("SELF_CHECK failed: config/qr_rule.json regex is unset (TODO).")
+                self._enter_failsafe(f"SELF_CHECK failed: {exc}")
                 return
             missing_setup.append("QR Rule")
 
@@ -4196,11 +4194,7 @@ class MissionManager:
         return snap.control_altitude(self._settings.safety.telemetry_stale_timeout_s)[0]
 
     def _frame_pump_loop(self) -> None:
-        """Pump camera frames at full capture FPS to Web GCS preview + single-slot YOLO/QR workers.
-
-        Decoupling preview submission from YOLO (~227 ms) and QR decoding allows the Web GCS
-        stream on :8080 to run at smooth 12-15 FPS while stamping the latest detection overlays.
-        """
+        """Feed the onboard detector and optional mission recorder."""
         last_frame_mono: float | None = None
         while not self._stop_event.is_set():
             try:
@@ -4226,7 +4220,7 @@ class MissionManager:
                     self._yolo_pending_frame = frame
                 self._yolo_frame_event.set()
 
-                if self._recorder is not None or self._preview_callback is not None:
+                if self._recorder is not None:
                     snap = self._telemetry.get_snapshot()
                     alt_m = self._current_alt_m(snap)
                     pos = snap.position
@@ -4262,10 +4256,7 @@ class MissionManager:
                         coverage=self._cached_cov_snap,
                         ground_offset_label=offset_lbl,
                     )
-                    if self._preview_callback is not None:
-                        self._preview_callback(frame_pkt)
-                    if self._recorder is not None:
-                        self._recorder.enqueue(frame_pkt)
+                    self._recorder.enqueue(frame_pkt)
             except Exception:
                 LOGGER.exception("Error in non-blocking mission frame pump.")
                 self._stop_event.wait(0.05)

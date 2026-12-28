@@ -33,6 +33,7 @@ from vision.box_detection import (
     ClassicalBoxDetector,
     HybridBoxDetector,
     YoloNcnnBoxDetector,
+    _letterbox_bgr,
     altitude_box_pixel_bounds,
     create_box_detector,
     decode_yolo_detections,
@@ -166,6 +167,23 @@ class BoxDetectionTest(unittest.TestCase):
         self.assertIsNotNone(top.a3_sheet_bbox)
         self.assertAlmostEqual(top.center_px[0], 320.0, delta=15.0)
         self.assertAlmostEqual(top.center_px[1], 240.0, delta=15.0)
+
+    @unittest.skipIf(cv2 is None or np is None, "OpenCV and NumPy required")
+    def test_yolo_letterbox_matches_original_pixels_and_mapping(self) -> None:
+        rng = np.random.default_rng(42)
+        frame = rng.integers(0, 256, (480, 640, 3), dtype=np.uint8)
+        # Configured input, asymmetric padding on each axis, no padding, float fallback.
+        for image in (frame, frame[:-2], frame[:, :478], frame[:, :600], frame.astype(np.float32)):
+            h, w = image.shape[:2]
+            with self.subTest(shape=image.shape, dtype=image.dtype):
+                scale = min(320 / w, 256 / h)
+                nw, nh = round(w * scale), round(h * scale)
+                x, y = (320 - nw) // 2, (256 - nh) // 2
+                expected = np.full((256, 320, 3), 114, dtype=np.uint8)
+                expected[y:y + nh, x:x + nw] = cv2.resize(image, (nw, nh), interpolation=cv2.INTER_LINEAR)
+                actual, ratio, left, top = _letterbox_bgr(image, 320, 256)
+                self.assertEqual((ratio, left, top), (scale, x, y))
+                np.testing.assert_array_equal(actual, expected)
 
     def test_yolo_decoder_parses_box_a3_and_applies_nms(self) -> None:
         if np is None:

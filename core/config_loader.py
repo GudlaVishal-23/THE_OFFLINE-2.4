@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import math
-import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -66,8 +65,8 @@ def _require_non_empty_str(section: dict[str, Any], key: str, context: str) -> s
 
 def _require_positive_number(section: dict[str, Any], key: str, context: str) -> float:
     value = section.get(key)
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
-        raise ConfigError(f"'{context}.{key}' must be a positive number.")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        raise ConfigError(f"'{context}.{key}' must be a finite positive number.")
     return float(value)
 
 
@@ -424,7 +423,11 @@ class InspectionConfig:
                 or (safety.max_altitude_m is not None and self.orbit_altitude_m > safety.max_altitude_m - self.arrival_m)
                 or (safety.max_horizontal_speed_mps is not None
                     and max(self.approach_speed_mps, self.orbit_speed_mps) > safety.max_horizontal_speed_mps)):
-            raise ConfigError("Inspection outside flight limits")
+            raise ConfigError(
+                "Inspection outside flight limits: check orbit_altitude_m with arrival_m against "
+                "safety.min_altitude_m/max_altitude_m and approach/orbit speeds against "
+                "safety.max_horizontal_speed_mps."
+            )
 
 
 @dataclass(frozen=True)
@@ -580,7 +583,7 @@ def load_settings(
     reserve_cell_v = 3.5 if reserve_cell_v is None else reserve_cell_v
     full_cell_v = _optional_float(safe_raw, "battery_full_cell_v", "safety")
     full_cell_v = 4.2 if full_cell_v is None else full_cell_v
-    if reserve_cell_v <= 0.0 or full_cell_v <= reserve_cell_v:
+    if not (0 < reserve_cell_v < full_cell_v < math.inf):
         raise ConfigError("'safety.battery_full_cell_v' must be > 'safety.battery_reserve_cell_v' > 0.")
 
     explicit_min_batt_v = _optional_float(safe_raw, "min_battery_voltage_v", "safety")
@@ -996,55 +999,50 @@ def find_pending_competition_configs(
     missing: list[str] = []
 
     if check_secondary:
-        sec = secondary if secondary is not None else load_secondary_configs(settings)
-        b_raw = sec.get("boundary", {})
-        shape = b_raw.get("shape")
-        if shape is None:
-            missing.append("config/boundary.json -> shape ('polygon' or 'circle' is still null)")
-        elif shape == "polygon":
-            verts = (b_raw.get("polygon") or {}).get("vertices")
-            if not isinstance(verts, list) or len(verts) < 3:
-                missing.append("config/boundary.json -> polygon.vertices needs >= 3 [lat, lon] points")
-        elif shape == "circle":
-            circ = b_raw.get("circle") or {}
-            if circ.get("center_lat") is None or circ.get("center_lon") is None or not circ.get("radius_m"):
-                missing.append("config/boundary.json -> circle center_lat/center_lon/radius_m incomplete")
-        else:
-            missing.append(f"config/boundary.json -> invalid shape {shape!r}")
+        # Runtime parsers depend on ConfigError, so import them after module initialization.
+        from mission.qr_payload_parser import parse_qr_rule
+        from navigation.boundary_manager import BoundaryError, BoundaryManager, parse_boundary_definition
 
-        q_raw = sec.get("qr_rule", {})
-        regex_val = q_raw.get("regex")
-        if regex_val is None or not str(regex_val).strip():
-            missing.append("config/qr_rule.json -> regex (two-digit extraction pattern is still null)")
-        else:
-            try:
-                re.compile(str(regex_val))
-            except re.error as exc:
-                missing.append(f"config/qr_rule.json -> invalid regex ({exc})")
+        sec = secondary if secondary is not None else load_secondary_configs(settings)
+        try:
+            boundary = parse_boundary_definition(sec.get("boundary", {}), settings.project.boundary_config)
+            margin = settings.navigation.boundary_margin_m
+            if margin is not None and math.isfinite(margin) and margin >= 0:
+                BoundaryManager(boundary, margin_m=margin)
+        except (ConfigError, BoundaryError, ValueError, OverflowError) as exc:
+            missing.append(f"Geofence: {exc}")
+
+        try:
+            rule = parse_qr_rule(sec.get("qr_rule", {}))
+            if rule.regex is None:
+                missing.append("qr_rule.regex is unset.")
+        except ConfigError as exc:
+            missing.append(str(exc))
 
     safe = settings.safety
-    if safe.max_horizontal_speed_mps is None or safe.max_horizontal_speed_mps <= 0:
-        missing.append("config/settings.json -> safety.max_horizontal_speed_mps is null or <= 0")
-    if safe.max_vertical_speed_mps is None or safe.max_vertical_speed_mps <= 0:
-        missing.append("config/settings.json -> safety.max_vertical_speed_mps is null or <= 0")
-    if safe.min_altitude_m is None or safe.min_altitude_m <= 0:
-        missing.append("config/settings.json -> safety.min_altitude_m is null or <= 0")
-    if safe.max_altitude_m is None or safe.max_altitude_m <= 0:
-        missing.append("config/settings.json -> safety.max_altitude_m is null or <= 0")
+    nav = settings.navigation
+    for section, config, keys in (
+        ("safety", safe, ("max_horizontal_speed_mps", "max_vertical_speed_mps",
+                          "min_altitude_m", "max_altitude_m", "min_battery_voltage_v")),
+        ("navigation", nav, ("search_altitude_m", "search_speed_mps")),
+    ):
+        for key in keys:
+            value = getattr(config, key)
+            if value is None or isinstance(value, bool) or not math.isfinite(value) or value <= 0:
+                missing.append(f"{section}.{key} must be set, finite and > 0.")
+
+    pct = safe.min_battery_remaining_pct
+    if pct is not None and not 0 <= pct <= 100:
+        missing.append("safety.min_battery_remaining_pct must be between 0 and 100.")
+    margin = nav.boundary_margin_m
+    if margin is None or isinstance(margin, bool) or not math.isfinite(margin) or margin < 0:
+        missing.append("navigation.boundary_margin_m must be set, finite and >= 0.")
     if (
         safe.min_altitude_m is not None
         and safe.max_altitude_m is not None
         and safe.max_altitude_m <= safe.min_altitude_m
     ):
         missing.append("config/settings.json -> safety.max_altitude_m must be > safety.min_altitude_m")
-    if safe.min_battery_voltage_v is None or safe.min_battery_voltage_v <= 0:
-        missing.append("config/settings.json -> safety.min_battery_voltage_v (or battery_cells) is null")
-
-    nav = settings.navigation
-    if nav.boundary_margin_m is None or nav.boundary_margin_m < 0:
-        missing.append("config/settings.json -> navigation.boundary_margin_m is null or < 0")
-    if nav.search_altitude_m is None or nav.search_altitude_m <= 0:
-        missing.append("config/settings.json -> navigation.search_altitude_m is null or <= 0")
     if (
         nav.search_altitude_m is not None
         and safe.min_altitude_m is not None
@@ -1054,8 +1052,6 @@ def find_pending_competition_configs(
         missing.append(
             "config/settings.json -> navigation.search_altitude_m must lie within [min_altitude_m, max_altitude_m]"
         )
-    if nav.search_speed_mps is None or nav.search_speed_mps <= 0:
-        missing.append("config/settings.json -> navigation.search_speed_mps is null or <= 0")
     if (
         nav.search_speed_mps is not None
         and safe.max_horizontal_speed_mps is not None

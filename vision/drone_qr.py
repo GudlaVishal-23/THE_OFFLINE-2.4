@@ -103,11 +103,28 @@ class DroneQR:
             except cv2.error:
                 found = False
             q = checked_quad(points, patch.shape) if found else None
+            patch_tried = False
+
+            def localized(result):
+                poly = [(a+left, b+top) for a, b in result.polygon]
+                self.describe(stats, checked_quad(poly, image.shape))
+                return replace(result, polygon=poly, bbox=(x, y, w, h))
+
             if q is not None and not trace.stopped():
                 original = q + np.float32([left, top])
                 self.describe(stats, original)
                 trace.quad = stats["corners"]
                 trace.warped = warp(patch, q)
+                # Try the native crop first when even its enlarged variant is
+                # smaller than the 256 px rectified symbol. Keep the warp for recovery.
+                if max(patch.shape) * self.config.qr_upscale_factor < 256:
+                    patch_tried = True
+                    stats.update(stage="localized")
+                    result = self.scanner.scan_frame(patch)
+                    if trace.stopped():
+                        return None
+                    if result:
+                        return localized(result)
                 stats.update(stage="rectified")
                 result = self.scanner.scan_frame(trace.warped)
                 if result and not trace.stopped():
@@ -143,7 +160,7 @@ class DroneQR:
                         self.describe(stats, checked_quad(poly, image.shape))
                         return replace(result, polygon=poly, bbox=(x,y,w,h),
                                        variant="aspect/" + result.variant)
-                result = self.scanner.scan_frame(patch)
+                result = None if patch_tried else self.scanner.scan_frame(patch)
                 if result is None and zxingcpp is not None and not trace.stopped():
                     for tag, restored in restore_motion(patch, trace):
                         result = self.scanner.scan_frame(restored, fast_preview=True, zxing_only=True)
@@ -161,9 +178,7 @@ class DroneQR:
                             result = replace(result, variant=tag)
                             break
                 if result and not trace.stopped():
-                    poly = [(a+left, b+top) for a, b in result.polygon]
-                    self.describe(stats, checked_quad(poly, image.shape))
-                    return replace(result, polygon=poly, bbox=(x, y, w, h))
+                    return localized(result)
         if not trace.stopped():
             stats.update(stage="recovery")
             result = self.scanner.scan_roi(image, (0, 0, *image.shape[1::-1]), padding_px=0)
